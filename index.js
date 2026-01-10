@@ -1,5 +1,9 @@
 require('dotenv').config();
-const { Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, Events } = require('discord.js');
+const { Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, Events, EmbedBuilder } = require('discord.js');
+const { createClient } = require('@supabase/supabase-js');
+
+// Supabaseクライアントの初期化
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
 const client = new Client({
     intents: [
@@ -9,9 +13,6 @@ const client = new Client({
     ],
 });
 
-// 出席データの簡易保存用（本来はデータベースを使います）
-const attendanceData = new Map();
-
 client.once(Events.ClientReady, c => {
     console.log(`Ready! Logged in as ${c.user.tag}`);
     console.log('ボットが起動しました。サーバーで !setup を入力して出席ボタンを表示させてください。');
@@ -20,8 +21,13 @@ client.once(Events.ClientReady, c => {
 client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
 
-    // ボタンを設置するためのコマンド
     if (message.content === '!setup') {
+        const embed = new EmbedBuilder()
+            .setTitle('🏠 プログラミング教室 出席管理')
+            .setDescription('レッスンに来たら下のボタンを押してね！\nキミの頑張りを記録するよ！')
+            .setColor('#0099ff')
+            .setTimestamp();
+
         const row = new ActionRowBuilder()
             .addComponents(
                 new ButtonBuilder()
@@ -31,7 +37,7 @@ client.on(Events.MessageCreate, async message => {
             );
 
         await message.channel.send({
-            content: '🏠 **プログラミング教室 出席管理**\nレッスンに来たら下のボタンを押してね！',
+            embeds: [embed],
             components: [row],
         });
     }
@@ -42,27 +48,77 @@ client.on(Events.InteractionCreate, async interaction => {
 
     if (interaction.customId === 'attendance_btn') {
         const userId = interaction.user.id;
+        const userName = interaction.user.username;
         const now = new Date();
-        const dateStr = now.toLocaleDateString('ja-JP');
+        const dateStr = now.toISOString().split('T')[0]; // YYYY-MM-DD 形式
 
-        // 出席記録の処理
-        if (!attendanceData.has(userId)) {
-            attendanceData.set(userId, { count: 0, lastDate: '' });
+        try {
+            // 1. 本日の出席があるか確認
+            const { data: existing, error: fetchError } = await supabase
+                .from('attendance')
+                .select('id')
+                .eq('user_id', userId)
+                .eq('attendance_date', dateStr);
+
+            if (fetchError) throw fetchError;
+
+            if (existing && existing.length > 0) {
+                return interaction.reply({
+                    content: '今日はすでに出席済みだよ！また次のレッスンも頑張ろう！',
+                    ephemeral: true
+                });
+            }
+
+            // 2. 出席を記録
+            const { error: insertError } = await supabase
+                .from('attendance')
+                .insert([
+                    { user_id: userId, user_name: userName, attendance_date: dateStr }
+                ]);
+
+            if (insertError) throw insertError;
+
+            // 3. 今月の集計を取得
+            const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+            const { count, error: countError } = await supabase
+                .from('attendance')
+                .select('*', { count: 'exact', head: true })
+                .eq('user_id', userId)
+                .gte('attendance_date', firstDayOfMonth);
+
+            if (countError) throw countError;
+
+            // 4. 通算の集計を取得
+            const { count: totalCount, error: totalError } = await supabase
+                .from('attendance')
+                .select('*', { count: 'exact', head: true })
+                .eq('user_id', userId);
+
+            if (totalError) throw totalError;
+
+            // 5. 成功メッセージを送信
+            const embed = new EmbedBuilder()
+                .setTitle('🎉 出席を記録しました！')
+                .setDescription(`**${userName}** くん、今日も来てくれてありがとう！`)
+                .addFields(
+                    { name: '🔥 今月の出席', value: `**${count}回**`, inline: true },
+                    { name: '🏆 通算の出席', value: `**${totalCount}回**`, inline: true }
+                )
+                .setColor('#2ECC71')
+                .setTimestamp();
+
+            await interaction.reply({
+                embeds: [embed],
+                ephemeral: false
+            });
+
+        } catch (error) {
+            console.error('Database Error:', error);
+            await interaction.reply({
+                content: 'ごめんね、エラーが起きちゃった。先生に教えてね！',
+                ephemeral: true
+            });
         }
-
-        const userRecord = attendanceData.get(userId);
-
-        if (userRecord.lastDate === dateStr) {
-            return interaction.reply({ content: '今日はすでに出席済みだよ！また次回頑張ろう！', ephemeral: true });
-        }
-
-        userRecord.count += 1;
-        userRecord.lastDate = dateStr;
-
-        await interaction.reply({
-            content: `🎉 **${interaction.user.username}** くん、出席完了！\n🔥 通算出席回数: **${userRecord.count}回**\n今日もプログラミングを楽しもう！`,
-            ephemeral: false // みんなに見えるようにする
-        });
     }
 });
 
