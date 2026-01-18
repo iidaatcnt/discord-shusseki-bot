@@ -1,6 +1,44 @@
 require('dotenv').config();
 const { Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, Events, EmbedBuilder } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
+const fs = require('fs');
+const path = require('path');
+
+// 二重起動を防止するためのロックファイルの設定
+const lockFile = path.join(__dirname, 'bot.lock');
+
+if (fs.existsSync(lockFile)) {
+    try {
+        const pid = parseInt(fs.readFileSync(lockFile, 'utf8'));
+        // プロセスが存在するか確認（シグナル0を送信）
+        process.kill(pid, 0);
+        console.log(`⚠️ ボットは既に別のプロセス（PID: ${pid}）で起動しています。`);
+        console.log('二重起動を防ぐため、このプロセスを終了します。');
+        process.exit(0);
+    } catch (e) {
+        // プロセスが存在しない場合は古いロックファイルを削除
+        try { fs.unlinkSync(lockFile); } catch (err) {}
+    }
+}
+
+// 現在のプロセスIDをロックファイルに書き込む
+fs.writeFileSync(lockFile, process.pid.toString());
+
+// 終了時にロックファイルを削除するクリーンアップ処理
+const cleanup = () => {
+    if (fs.existsSync(lockFile)) {
+        try { fs.unlinkSync(lockFile); } catch (e) {}
+    }
+};
+
+process.on('exit', cleanup);
+process.on('SIGINT', () => { cleanup(); process.exit(); });
+process.on('SIGTERM', () => { cleanup(); process.exit(); });
+process.on('uncaughtException', (err) => {
+    console.error('予期せぬエラーが発生しました:', err);
+    cleanup();
+    process.exit(1);
+});
 
 // Supabaseクライアントの初期化
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
@@ -22,6 +60,22 @@ client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
 
     if (message.content === '!setup') {
+        // 既存のセットアップメッセージを探して削除（二重表示を防止）
+        try {
+            const fetchedMessages = await message.channel.messages.fetch({ limit: 50 });
+            const oldSetupMessages = fetchedMessages.filter(m => 
+                m.author.id === client.user.id && 
+                m.embeds.length > 0 && 
+                m.embeds[0].title === '🏠 プログラミング教室 出席管理'
+            );
+
+            for (const oldMsg of oldSetupMessages.values()) {
+                await oldMsg.delete().catch(() => {});
+            }
+        } catch (err) {
+            console.error('古いメッセージの削除中にエラーが発生しました:', err);
+        }
+
         const embed = new EmbedBuilder()
             .setTitle('🏠 プログラミング教室 出席管理')
             .setDescription('レッスンに来たら下のボタンを押してね！\nキミの頑張りを記録するよ！')
